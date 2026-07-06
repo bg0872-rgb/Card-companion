@@ -1,0 +1,1 @@
+[{"id": "base1-4", "name": "Charizard", "type": "Fire", "hp": 120, "atk": 100, "ability": "Energy Burn: Turn all Energy into Fire."}, {"id": "base1-2", "name": "Blastoise", "type": "Water", "hp": 100, "atk": 40, "ability": "Hydro Pump: x"}, {"id": "base1-15", "name": "Venusaur", "type": "Grass", "hp": 100, "atk": 60, "ability": "Solar Beam: x"}]

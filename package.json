@@ -1,0 +1,354 @@
+/**
+ * On-device game engine. This is a direct port of the previously-tested Python
+ * backend (game.py) — same rules, same registries — so it can run entirely on a
+ * phone with no server. One phone (the "host") owns this engine; the other phone
+ * receives state/event broadcasts over the peer connection (see net/protocol.ts).
+ */
+import { Card, FieldEntry, FieldState, GameMode, GameState, PlayerState, BattleEvent } from "./types";
+
+const DEFENSE_REDUCTION = 0.5;
+const GUARD_REDUCTION = 0.4;
+const NEAR_HALF_Y = 0.5; // y >= this = Player 1 (near the camera)
+
+export const FIELD_SPELL_EFFECTS: Record<string, { attribute: string; atkBoost: number }> = {
+  "molten destruction": { attribute: "Fire", atkBoost: 8 },
+  umiiruka: { attribute: "Water", atkBoost: 8 },
+  "rising air current": { attribute: "Wind", atkBoost: 8 },
+  "gaia power": { attribute: "Earth", atkBoost: 8 },
+  "luminous spark": { attribute: "Light", atkBoost: 8 },
+  "mystic plasma zone": { attribute: "Dark", atkBoost: 8 },
+};
+
+export const TRAP_EFFECTS: Record<string, "reflect" | "wipe_attackers" | "destroy_strongest"> = {
+  "magic cylinder": "reflect",
+  "mirror force": "wipe_attackers",
+  "trap hole": "destroy_strongest",
+};
+
+export const MONSTER_EFFECTS: Record<
+  string,
+  | { trigger: "summon"; effect: "destroy_foe_strongest" }
+  | { trigger: "summon"; effect: "heal_owner"; amount: number }
+  | { trigger: "attack"; effect: "bonus_damage"; amount: number }
+  | { trigger: "attack"; effect: "pierce" }
+> = {
+  "man-eater bug": { trigger: "summon", effect: "destroy_foe_strongest" },
+  marshmallon: { trigger: "summon", effect: "heal_owner", amount: 10 },
+  "summoned skull": { trigger: "attack", effect: "bonus_damage", amount: 6 },
+  "dark magician": { trigger: "attack", effect: "pierce" },
+};
+
+const SUPER_EFFECTIVE = 1.5;
+const NOT_EFFECTIVE = 0.5;
+export const TYPE_ADVANTAGE: Record<GameMode, Record<string, string[]>> = {
+  pokemon: {
+    Fire: ["Grass", "Metal"], Grass: ["Water"], Water: ["Fire"],
+    Lightning: ["Water"], Fighting: ["Colorless", "Darkness"], Psychic: ["Fighting"],
+  },
+  yugioh: { Fire: ["Wind"], Wind: ["Earth"], Earth: ["Water"], Water: ["Fire"], Light: ["Dark"], Dark: ["Light"] },
+  magic: { Red: ["Green"], Green: ["Blue"], Blue: ["Red"], White: ["Black"], Black: ["White"] },
+  custom: {},
+};
+
+function owner(y: number): 1 | 2 {
+  return y >= NEAR_HALF_Y ? 1 : 2;
+}
+
+function newPlayer(id: 1 | 2, name: string): PlayerState {
+  return { id, name, hp: 100, maxHp: 100, wins: 0, guarding: false, field: [] };
+}
+
+export class Game {
+  mode: GameMode = "pokemon";
+  turn: 1 | 2 = 1;
+  gameOver = false;
+  winner: 1 | 2 | null = null;
+  players: Record<1 | 2, PlayerState> = { 1: newPlayer(1, "Player 1"), 2: newPlayer(2, "Player 2") };
+
+  activeFieldSpell: Record<1 | 2, string | null> = { 1: null, 2: null };
+  activeTraps: Record<1 | 2, Set<string>> = { 1: new Set(), 2: new Set() };
+  activeMonsters: Record<1 | 2, Set<string>> = { 1: new Set(), 2: new Set() };
+
+  state(): GameState {
+    return { mode: this.mode, turn: this.turn, gameOver: this.gameOver, winner: this.winner, players: this.players };
+  }
+
+  setMode(mode: GameMode) {
+    this.mode = mode;
+    this.players[1].field = [];
+    this.players[2].field = [];
+  }
+
+  /** Feed a fresh set of field detections (from OCR this frame). Empty frame is ignored
+   *  so one bad/occluded capture doesn't wipe the board — see net/tracker.ts for the
+   *  temporal stabilizer that should sit in front of this in production. */
+  updateField(entries: FieldEntry[]) {
+    if (entries.length === 0) return;
+    this.players[1].field = [];
+    this.players[2].field = [];
+    for (const e of entries) {
+      this.players[owner(e.position.y)].field.push(e);
+    }
+  }
+
+  /** Merge a single manually-scanned card (companion close-up scan) into a player's
+   *  field WITHOUT touching the rest of the board — unlike updateField, which replaces
+   *  everything each frame for the continuous host scan. Replaces an existing entry for
+   *  the same card name if present (e.g. re-scanning after a flip), else adds it. */
+  addManualCard(player: 1 | 2, card: Card, state: FieldState) {
+    const field = this.players[player].field;
+    const idx = field.findIndex(f => f.card?.name === card.name);
+    const entry: FieldEntry = { card, state, position: { x: 0.5, y: player === 1 ? 0.9 : 0.1 } };
+    if (idx >= 0) field[idx] = entry;
+    else field.push(entry);
+  }
+
+  private activeMonster(pid: 1 | 2): FieldEntry | null {
+    const faceUp = this.players[pid].field.filter(f => f.card && (f.state === "attack" || f.state === "defense"));
+    if (faceUp.length === 0) return null;
+    return faceUp.reduce((a, b) => (b.card!.atk > a.card!.atk ? b : a));
+  }
+
+  private hasSet(pid: 1 | 2): boolean {
+    return this.players[pid].field.some(f => f.state === "set");
+  }
+
+  private consumeSet(pid: 1 | 2): boolean {
+    const idx = this.players[pid].field.findIndex(f => f.state === "set");
+    if (idx === -1) return false;
+    this.players[pid].field.splice(idx, 1);
+    return true;
+  }
+
+  scoreText(): string {
+    const line = (p: PlayerState) => `${p.name}: ${p.hp} hit points, ${p.wins} ${p.wins === 1 ? "win" : "wins"}.`;
+    return `${line(this.players[1])} ${line(this.players[2])}`;
+  }
+
+  handleVoice(transcript: string, player: 1 | 2): BattleEvent | null {
+    const t = transcript.toLowerCase();
+    if (t.includes("attack")) return this.applyAction("attack", player);
+    if (t.includes("defend") || t.includes("block")) return this.applyAction("defend", player);
+    if (t.includes("score") || t.includes("status")) return { kind: "announce", text: this.scoreText() };
+    if (t.includes("magic")) this.setMode("magic");
+    else if (t.includes("yugioh") || t.includes("yu-gi")) this.setMode("yugioh");
+    else if (t.includes("pokemon") || t.includes("pokémon")) this.setMode("pokemon");
+    else if (t.includes("custom")) this.setMode("custom");
+    return null;
+  }
+
+  private fieldSpellBoost(attackerCard: Card): number {
+    let boost = 0;
+    for (const o of [1, 2] as const) {
+      const name = this.activeFieldSpell[o];
+      if (!name) continue;
+      const effect = FIELD_SPELL_EFFECTS[name.toLowerCase()];
+      if (effect && effect.attribute === attackerCard.type) boost += effect.atkBoost;
+    }
+    return boost;
+  }
+
+  private typeEffectiveness(attackerType: string, defenderType: string): [number, "super" | "normal" | "weak"] {
+    const chart = TYPE_ADVANTAGE[this.mode] ?? {};
+    if ((chart[attackerType] ?? []).includes(defenderType)) return [SUPER_EFFECTIVE, "super"];
+    if ((chart[defenderType] ?? []).includes(attackerType)) return [NOT_EFFECTIVE, "weak"];
+    return [1.0, "normal"];
+  }
+
+  applyAction(action: "attack" | "defend", player: 1 | 2): BattleEvent | null {
+    if (this.gameOver) return null;
+    const me = this.players[player];
+    const foeId: 1 | 2 = player === 1 ? 2 : 1;
+    const foe = this.players[foeId];
+
+    if (action === "defend") {
+      me.guarding = true;
+      this.endTurn();
+      return { kind: "defend", player };
+    }
+
+    const mon = this.activeMonster(player);
+    const source: Card | null = mon?.card ?? null;
+    if (!source) return null;
+
+    let dmg = source.atk + Math.floor(Math.random() * 6);
+    if (source.ability.toLowerCase().includes("burns")) dmg += 4;
+    const fieldBoost = this.fieldSpellBoost(source);
+    dmg += fieldBoost;
+
+    let pierce = false;
+    let note: string | null = null;
+    const spec = MONSTER_EFFECTS[source.name.toLowerCase()];
+    if (spec && spec.trigger === "attack") {
+      if (spec.effect === "bonus_damage") { dmg += spec.amount; note = `${source.name} bonus +${spec.amount}`; }
+      else if (spec.effect === "pierce") { pierce = true; note = `${source.name} pierces defense`; }
+    }
+
+    if (this.hasSet(foeId)) {
+      this.consumeSet(foeId);
+      this.endTurn();
+      return { kind: "trap", attacker: player, target: foeId, attackerName: source.name };
+    }
+
+    let blocked = false;
+    if (foe.guarding) {
+      dmg = Math.floor(dmg * GUARD_REDUCTION);
+      foe.guarding = false;
+      blocked = true;
+    }
+
+    const foeMon = this.activeMonster(foeId);
+    let effectiveness: "super" | "normal" | "weak" = "normal";
+    if (foeMon?.card) {
+      const [mult, eff] = this.typeEffectiveness(source.type, foeMon.card.type);
+      dmg = Math.floor(dmg * mult);
+      effectiveness = eff;
+    }
+
+    const defense = !!(foeMon && foeMon.state === "defense");
+    if (defense && !pierce) dmg = Math.floor(dmg * DEFENSE_REDUCTION);
+
+    foe.hp = Math.max(0, foe.hp - dmg);
+    this.checkWin();
+    if (!this.gameOver) this.endTurn();
+
+    return { kind: "attack", attacker: player, target: foeId, damage: dmg, blocked, defense,
+      fieldBoost, effectiveness, pierce, note, attackerName: source.name };
+  }
+
+  /** One event per Field Spell newly played (not re-fired while it stays on the board). */
+  detectNewFieldSpell(entries: FieldEntry[]): { owner: 1 | 2; card: Card }[] {
+    const seen: Record<1 | 2, Card | null> = { 1: null, 2: null };
+    for (const e of entries) {
+      if (e.card?.subtype === "Field") seen[owner(e.position.y)] = e.card;
+    }
+    const events: { owner: 1 | 2; card: Card }[] = [];
+    for (const o of [1, 2] as const) {
+      const curr = seen[o];
+      if (curr && curr.name !== this.activeFieldSpell[o]) events.push({ owner: o, card: curr });
+      this.activeFieldSpell[o] = curr ? curr.name : null;
+    }
+    return events;
+  }
+
+  /** One event per set card flipped face-up into a recognized Trap; applies its effect. */
+  detectTrapFlips(entries: FieldEntry[]): { owner: 1 | 2; name: string; effect: string }[] {
+    const current: Record<1 | 2, Set<string>> = { 1: new Set(), 2: new Set() };
+    const byName: Record<1 | 2, Record<string, Card>> = { 1: {}, 2: {} };
+    for (const e of entries) {
+      if (e.card && e.card.type === "Trap") {
+        const o = owner(e.position.y);
+        current[o].add(e.card.name);
+        byName[o][e.card.name] = e.card;
+      }
+    }
+    const events: { owner: 1 | 2; name: string; effect: string }[] = [];
+    for (const o of [1, 2] as const) {
+      for (const name of current[o]) {
+        if (!this.activeTraps[o].has(name)) {
+          events.push({ owner: o, name, effect: this.applyTrap(o, byName[o][name]) });
+        }
+      }
+      this.activeTraps[o] = current[o];
+    }
+    return events;
+  }
+
+  private applyTrap(owner: 1 | 2, card: Card): string {
+    const opp: 1 | 2 = owner === 1 ? 2 : 1;
+    const kind = TRAP_EFFECTS[card.name.toLowerCase()];
+    if (kind === "reflect") {
+      const mon = this.activeMonster(opp);
+      const dmg = mon?.card ? mon.card.atk : 10;
+      this.players[opp].hp = Math.max(0, this.players[opp].hp - dmg);
+      this.checkWin();
+      return `reflected ${dmg} damage to Player ${opp}`;
+    }
+    if (kind === "wipe_attackers") {
+      const before = this.players[opp].field.length;
+      this.players[opp].field = this.players[opp].field.filter(f => f.state !== "attack");
+      return `destroyed ${before - this.players[opp].field.length} attack-position monster(s)`;
+    }
+    if (kind === "destroy_strongest") {
+      const mon = this.activeMonster(opp);
+      if (mon) {
+        this.players[opp].field = this.players[opp].field.filter(f => f !== mon);
+        return `destroyed ${mon.card!.name}`;
+      }
+      return "no monster to destroy";
+    }
+    return "trap revealed";
+  }
+
+  /** One event per monster newly summoned face-up with an on-summon effect. */
+  detectNewMonsters(entries: FieldEntry[]): { owner: 1 | 2; name: string; effect: string }[] {
+    const current: Record<1 | 2, Set<string>> = { 1: new Set(), 2: new Set() };
+    const byName: Record<1 | 2, Record<string, Card>> = { 1: {}, 2: {} };
+    for (const e of entries) {
+      if (e.card && e.card.type !== "Spell" && e.card.type !== "Trap") {
+        const o = owner(e.position.y);
+        current[o].add(e.card.name);
+        byName[o][e.card.name] = e.card;
+      }
+    }
+    const events: { owner: 1 | 2; name: string; effect: string }[] = [];
+    for (const o of [1, 2] as const) {
+      for (const name of current[o]) {
+        if (!this.activeMonsters[o].has(name)) {
+          const spec = MONSTER_EFFECTS[name.toLowerCase()];
+          if (spec && spec.trigger === "summon") {
+            events.push({ owner: o, name, effect: this.applySummon(o, spec) });
+          }
+        }
+      }
+      this.activeMonsters[o] = current[o];
+    }
+    return events;
+  }
+
+  private applySummon(owner: 1 | 2, spec: { effect: string; amount?: number }): string {
+    const opp: 1 | 2 = owner === 1 ? 2 : 1;
+    if (spec.effect === "destroy_foe_strongest") {
+      const mon = this.activeMonster(opp);
+      if (mon) {
+        this.players[opp].field = this.players[opp].field.filter(f => f !== mon);
+        return `destroyed ${mon.card!.name}`;
+      }
+      return "no monster to destroy";
+    }
+    if (spec.effect === "heal_owner") {
+      const amt = spec.amount ?? 10;
+      const p = this.players[owner];
+      p.hp = Math.min(p.maxHp, p.hp + amt);
+      return `healed Player ${owner} +${amt}`;
+    }
+    return "effect resolved";
+  }
+
+  private endTurn() {
+    for (const p of Object.values(this.players)) {
+      // (placeholder for passive per-turn abilities, mirrors Python's grass "regrow")
+    }
+    this.turn = this.turn === 1 ? 2 : 1;
+  }
+
+  private checkWin() {
+    for (const pid of [1, 2] as const) {
+      if (this.players[pid].hp <= 0) {
+        this.gameOver = true;
+        this.winner = pid === 1 ? 2 : 1;
+        this.players[this.winner].wins += 1;
+      }
+    }
+  }
+
+  resetRound() {
+    for (const p of Object.values(this.players)) {
+      p.hp = p.maxHp; p.guarding = false; p.field = [];
+    }
+    this.gameOver = false; this.winner = null; this.turn = 1;
+    this.activeFieldSpell = { 1: null, 2: null };
+    this.activeTraps = { 1: new Set(), 2: new Set() };
+    this.activeMonsters = { 1: new Set(), 2: new Set() };
+  }
+}

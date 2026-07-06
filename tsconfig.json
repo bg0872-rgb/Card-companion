@@ -1,0 +1,55 @@
+import { CardDatabase, extractHpHint } from "../engine/cardMatch";
+import { Card } from "../engine/types";
+
+let failures = 0;
+function assert(cond: boolean, msg: string) {
+  if (!cond) { console.error("  \u2717 FAIL: " + msg); failures++; }
+}
+
+console.log("=== extractHpHint: recognizes real HP text, ignores noise ===");
+{
+  assert(extractHpHint(["Charizard", "HP 150", "Fire"]) === 150, '"HP 150" -> 150');
+  assert(extractHpHint(["Charizard", "150 HP", "Fire"]) === 150, '"150 HP" -> 150');
+  assert(extractHpHint(["Charizard", "HP:120", "Fire"]) === 120, '"HP:120" -> 120');
+  assert(extractHpHint(["Deals 30 damage", "Retreat Cost 2"]) === null, "bare unrelated numbers ignored, no false HP");
+  assert(extractHpHint([]) === null, "empty input -> null");
+  assert(extractHpHint(["HP 5000"]) === null, "absurd out-of-range HP rejected");
+  console.log("  ok");
+}
+
+const cards: Card[] = [
+  { id: "base1-4", name: "Charizard", type: "Fire", hp: 120, atk: 30, ability: "Base Set print" },
+  { id: "sv1-125", name: "Charizard", type: "Fire", hp: 330, atk: 50, ability: "Scarlet & Violet print" },
+];
+const db = new CardDatabase(cards);
+
+console.log("\n=== Same name, same case, different prints: HP hint picks the right one ===");
+{
+  const lines1 = ["Charizard", "HP 120", "Fire Type"];
+  const r1 = db.matchBest(lines1);
+  console.log(`  scan with "HP 120" among lines -> ${r1.card?.id} (${r1.card?.ability})`);
+  assert(r1.card?.id === "base1-4", "resolves to the Base Set print when HP 120 is read");
+
+  const lines2 = ["Charizard", "HP 330", "Fire Type"];
+  const r2 = db.matchBest(lines2);
+  console.log(`  scan with "HP 330" among lines -> ${r2.card?.id} (${r2.card?.ability})`);
+  assert(r2.card?.id === "sv1-125", "resolves to the modern print when HP 330 is read");
+}
+
+console.log("\n=== Without an HP hint, still resolves to A valid print (old behavior preserved) ===");
+{
+  const r = db.matchBest(["Charizard", "Fire Type"]); // no HP line present
+  console.log(`  no HP line -> ${r.card?.id}`);
+  assert(r.card !== null, "still returns a valid card, doesn't fail");
+}
+
+console.log("\n=== HP hint doesn't interfere with unambiguous single-print cards ===");
+{
+  const single = new CardDatabase([{ id: "x", name: "Iron Golem", type: "Earth", hp: 95, atk: 13, ability: "x" }]);
+  const r = single.matchBest(["Iron Golem", "HP 999"]); // wildly wrong HP shouldn't matter, only one candidate
+  assert(r.card?.id === "x", "single-candidate match is unaffected by an irrelevant HP hint");
+  console.log("  ok");
+}
+
+console.log("\n" + (failures === 0 ? "\u2713 ALL HP-HINT TESTS PASSED" : `\u2717 ${failures} TEST(S) FAILED`));
+process.exit(failures === 0 ? 0 : 1);

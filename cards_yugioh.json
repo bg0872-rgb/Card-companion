@@ -1,0 +1,29 @@
+/**
+ * On-device voice commands. Recognition runs entirely on the phone — only the parsed
+ * transcript is used locally (host) or sent over the peer connection (companion).
+ * Install:  npx expo install expo-speech-recognition
+ * Needs a dev build (native module) — see the project README.
+ */
+import { useState } from "react";
+import { ExpoSpeechRecognitionModule, useSpeechRecognitionEvent } from "expo-speech-recognition";
+
+export function useVoiceCommands(onTranscript: (transcript: string) => void) {
+  const [listening, setListening] = useState(false);
+
+  useSpeechRecognitionEvent("result", (e: any) => {
+    const transcript: string = e.results?.[0]?.transcript ?? "";
+    if (transcript) onTranscript(transcript);
+  });
+  useSpeechRecognitionEvent("end", () => setListening(false));
+  useSpeechRecognitionEvent("error", () => setListening(false));
+
+  const start = async () => {
+    const perm = await ExpoSpeechRecognitionModule.requestPermissionsAsync();
+    if (!perm.granted) return;
+    setListening(true);
+    ExpoSpeechRecognitionModule.start({ lang: "en-US", interimResults: false, continuous: true });
+  };
+  const stop = () => { ExpoSpeechRecognitionModule.stop(); setListening(false); };
+
+  return { listening, start, stop };
+}

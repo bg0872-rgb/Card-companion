@@ -1,0 +1,371 @@
+/**
+ * Card Battle Companion — single app, no server.
+ *
+ * One phone runs as HOST: does camera OCR, owns the Game engine, broadcasts state.
+ * The other runs as COMPANION: shows the scoreboard/animations, sends voice/manual
+ * commands back. Both roles live in this one file/app — pick a role on launch.
+ *
+ * Networking: see net/connection.ts. Native OCR: see ocr.ts. Both need real-device
+ * testing (documented there) — the game logic and message protocol driving this screen
+ * are already fully tested in tools/test_*.ts.
+ */
+import React, { useEffect, useRef, useState } from "react";
+import { View, Text, TouchableOpacity, StyleSheet, Animated } from "react-native";
+import { CameraView, useCameraPermissions } from "expo-camera";
+import * as Speech from "expo-speech";
+
+import { Game } from "../engine/game";
+import { CardDatabase } from "../engine/cardMatch";
+import { FieldTracker } from "../engine/tracker";
+import { GameState, BattleEvent, FieldEntry, GameMode } from "../engine/types";
+import { CompanionMessage, HostMessage } from "../net/protocol";
+import { CompanionView, initialView, applyHostMessage } from "../net/companionView";
+import { Connection } from "../net/connection"; // see net/connection.ts
+import { scanFrameForCardNames } from "./ocr"; // see ocr.ts
+import { useVoiceCommands } from "./voice";
+
+import cardsPokemon from "./assets/cards_pokemon.json";
+import cardsMagic from "./assets/cards_magic.json";
+import cardsYugioh from "./assets/cards_yugioh.json";
+
+const DATABASES: Record<GameMode, CardDatabase> = {
+  pokemon: new CardDatabase(cardsPokemon as any),
+  magic: new CardDatabase(cardsMagic as any),
+  yugioh: new CardDatabase(cardsYugioh as any),
+  custom: new CardDatabase([]),
+};
+
+type Role = "unset" | "host" | "companion";
+
+export default function App() {
+  const [role, setRole] = useState<Role>("unset");
+  if (role === "unset") return <RoleSelect onPick={setRole} />;
+  return role === "host" ? <HostScreen /> : <CompanionScreen />;
+}
+
+function RoleSelect({ onPick }: { onPick: (r: Role) => void }) {
+  return (
+    <View style={s.center}>
+      <Text style={s.title}>Card Battle Companion</Text>
+      <Text style={s.subtitle}>Which phone is this?</Text>
+      <TouchableOpacity style={s.roleBtn} onPress={() => onPick("host")}>
+        <Text style={s.roleBtnTitle}>📷 Table phone (host)</Text>
+        <Text style={s.roleBtnSub}>Watches the cards, does OCR + voice</Text>
+      </TouchableOpacity>
+      <TouchableOpacity style={s.roleBtn} onPress={() => onPick("companion")}>
+        <Text style={s.roleBtnTitle}>📺 Scoreboard (companion)</Text>
+        <Text style={s.roleBtnSub}>Shows HP, animations, field</Text>
+      </TouchableOpacity>
+    </View>
+  );
+}
+
+// ============================== HOST ==============================
+function HostScreen() {
+  const [perm, requestPerm] = useCameraPermissions();
+  const [mode, setMode] = useState<GameMode>("pokemon");
+  const [status, setStatus] = useState("Starting…");
+  const [autoScan, setAutoScan] = useState(false);
+  const cam = useRef<CameraView | null>(null);
+  const game = useRef(new Game()).current;
+  const tracker = useRef(new FieldTracker()).current;
+  const conn = useRef<Connection | null>(null);
+  const scanTimer = useRef<any>(null);
+  const modeRef = useRef(mode);
+  modeRef.current = mode;
+
+  useEffect(() => {
+    conn.current = new Connection("host");
+    conn.current.onMessage((raw: string) => {
+      const msg: CompanionMessage = JSON.parse(raw);
+      handleCompanionMessage(msg);
+    });
+    conn.current.start().then(() => setStatus("Waiting for companion phone…"));
+    conn.current.onPeerConnected(() => {
+      setStatus("Companion connected");
+      broadcast({ type: "welcome", hostName: "This phone" });
+      broadcast({ type: "state", state: game.state() });
+    });
+    return () => conn.current?.stop();
+  }, []);
+
+  const broadcast = (msg: HostMessage) => conn.current?.send(JSON.stringify(msg));
+
+  const handleCompanionMessage = (msg: CompanionMessage) => {
+    if (msg.type === "action") {
+      const ev = game.applyAction(msg.action, msg.player);
+      if (ev) broadcast({ type: "event", event: ev });
+      broadcast({ type: "state", state: game.state() });
+    } else if (msg.type === "voice_command") {
+      const ev = game.handleVoice(msg.transcript, msg.player);
+      if (ev) broadcast({ type: "event", event: ev });
+      broadcast({ type: "state", state: game.state() });
+    } else if (msg.type === "set_mode") {
+      setMode(msg.mode);
+      game.setMode(msg.mode);
+      broadcast({ type: "state", state: game.state() });
+    } else if (msg.type === "manual_scan") {
+      // Companion did its own close-up OCR scan and resolved a card locally; just
+      // merge it into the field — see Game.addManualCard for why this doesn't wipe
+      // whatever the host's continuous field scan already found.
+      game.addManualCard(msg.player, msg.card, msg.state);
+      broadcast({ type: "state", state: game.state() });
+    }
+  };
+
+  // ---- Continuous field scan: this is the "companion, auto-scan" loop ----
+  const scanOnce = async () => {
+    const photo = await cam.current?.takePictureAsync({ base64: true, quality: 0.5 });
+    if (!photo?.base64) return;
+    // scanFrameForCardNames does OCR + per-region orientation/position (see ocr.ts),
+    // then each recognized text is matched to the local DB — no server round trip.
+    const raw = await scanFrameForCardNames(photo.base64);
+    const db = DATABASES[modeRef.current as GameMode];
+    const entries: FieldEntry[] = raw.map(r => ({
+      card: db.match(r.text).card,
+      state: r.state,
+      position: r.position,
+    }));
+
+    const { stable, events } = tracker.update(entries);
+    game.updateField(stable);
+    broadcast({ type: "field_update", entries: stable, trackerEvents: events });
+
+    for (const fs of game.detectNewFieldSpell(stable))
+      broadcast({ type: "event", event: { kind: "field_spell", owner: fs.owner, name: fs.card.name } });
+    for (const tf of game.detectTrapFlips(stable))
+      broadcast({ type: "event", event: { kind: "trap_reveal", owner: tf.owner, name: tf.name, effect: tf.effect } });
+    for (const sm of game.detectNewMonsters(stable))
+      broadcast({ type: "event", event: { kind: "monster_effect", owner: sm.owner, name: sm.name, effect: sm.effect } });
+    broadcast({ type: "state", state: game.state() });
+  };
+
+  const toggleAutoScan = () => {
+    if (autoScan) { clearInterval(scanTimer.current); setAutoScan(false); }
+    else { setAutoScan(true); scanTimer.current = setInterval(scanOnce, 900); }
+  };
+  useEffect(() => () => clearInterval(scanTimer.current), []);
+
+  const onVoiceCommand = (transcript: string, player: 1 | 2 = 1) => {
+    const ev = game.handleVoice(transcript, player);
+    if (ev) broadcast({ type: "event", event: ev });
+    broadcast({ type: "state", state: game.state() });
+  };
+  const voice = useVoiceCommands(onVoiceCommand);
+
+  if (!perm?.granted) {
+    return (
+      <View style={s.center}>
+        <Text style={s.subtitle}>Camera permission needed</Text>
+        <TouchableOpacity style={s.roleBtn} onPress={requestPerm}><Text style={s.roleBtnTitle}>Grant</Text></TouchableOpacity>
+      </View>
+    );
+  }
+
+  return (
+    <View style={s.root}>
+      <CameraView ref={cam} style={s.cam} facing="back" />
+      <Text style={s.status}>{status}</Text>
+      <TouchableOpacity
+        style={[s.bigBtn, autoScan && s.bigBtnOn]}
+        onPress={toggleAutoScan}>
+        <Text style={s.bigBtnTxt}>
+          {autoScan ? "⏹ Stop auto-play" : "▶️ Start auto-play (hands-free)"}
+        </Text>
+      </TouchableOpacity>
+      <TouchableOpacity
+        style={[s.voiceBtn, voice.listening && s.voiceOn]}
+        onPress={() => (voice.listening ? voice.stop() : voice.start())}>
+        <Text style={s.bigBtnTxt}>{voice.listening ? "⏹ Stop voice" : "🎙️ Voice on"}</Text>
+      </TouchableOpacity>
+      <Text style={s.hint}>Say "attack" or "defend" any time — no tapping needed once auto-play is on.</Text>
+    </View>
+  );
+}
+
+// ============================== COMPANION ==============================
+function CompanionScreen() {
+  const [view, setView] = useState<CompanionView>(initialView());
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [scanState, setScanState] = useState<"attack" | "defense">("attack");
+  const [scanStatus, setScanStatus] = useState("");
+  const [perm, requestPerm] = useCameraPermissions();
+  const cam = useRef<CameraView | null>(null);
+  const conn = useRef<Connection | null>(null);
+  const shake1 = useRef(new Animated.Value(0)).current;
+  const shake2 = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    conn.current = new Connection("companion");
+    conn.current.onMessage((raw: string) => {
+      const msg: HostMessage = JSON.parse(raw);
+      setView((v: CompanionView) => applyHostMessage(v, msg));
+      if (msg.type === "event") playEvent(msg.event);
+    });
+    conn.current.start();
+    return () => conn.current?.stop();
+  }, []);
+
+  const send = (msg: CompanionMessage) => conn.current?.send(JSON.stringify(msg));
+
+  const doShake = (v: Animated.Value) =>
+    Animated.sequence([
+      Animated.timing(v, { toValue: 1, duration: 60, useNativeDriver: true }),
+      Animated.timing(v, { toValue: -1, duration: 60, useNativeDriver: true }),
+      Animated.timing(v, { toValue: 0, duration: 60, useNativeDriver: true }),
+    ]).start();
+
+  const playEvent = (ev: BattleEvent) => {
+    if (ev.kind === "attack") doShake(ev.target === 1 ? shake1 : shake2);
+    if (ev.kind === "trap") Speech.speak(`Trap! ${ev.attackerName}'s attack was negated.`);
+    if (ev.kind === "field_spell") Speech.speak(`Field spell activated. ${ev.name}.`);
+    if (ev.kind === "announce") Speech.speak(ev.text);
+  };
+
+  // ---- Close-up manual scan: for a loud room, or to fill in a card the host's wide
+  // camera missed. Companion has its own copy of the card databases (same app bundle),
+  // so it can OCR + match locally and just tell the host which card + which player. ----
+  const scanForPlayer = async (player: 1 | 2) => {
+    setScanStatus("Scanning…");
+    const photo = await cam.current?.takePictureAsync({ base64: true, quality: 0.6 });
+    if (!photo?.base64) { setScanStatus("No camera frame captured."); return; }
+    const mode = (view.state?.mode ?? "yugioh") as GameMode;
+    const db = DATABASES[mode];
+    const candidates = await scanFrameForCardNames(photo.base64);
+    const best = db.matchBest(candidates.map(c => c.text));
+    if (!best.card) { setScanStatus("Not recognized — try better lighting / closer."); return; }
+    send({ type: "manual_scan", player, card: best.card, state: scanState });
+    setScanStatus(`Added "${best.card.name}" to Player ${player}.`);
+  };
+
+  if (!view.connected || !view.state) {
+    return <View style={s.center}><Text style={s.subtitle}>Looking for the table phone…</Text></View>;
+  }
+
+  const p1 = view.state.players[1];
+  const p2 = view.state.players[2];
+
+  return (
+    <View style={s.root}>
+      <Text style={s.title}>Card Battle Companion</Text>
+      {view.state.gameOver && (
+        <Text style={s.win}>{view.state.players[view.state.winner!].name} Wins! 🏆</Text>
+      )}
+      <View style={s.arena}>
+        <PlayerCard p={p1} anim={shake1} active={view.state.turn === 1} />
+        <PlayerCard p={p2} anim={shake2} active={view.state.turn === 2} />
+      </View>
+      <View style={s.row}>
+        <TouchableOpacity style={s.cmd} onPress={() => send({ type: "action", action: "attack", player: 1 })}>
+          <Text style={s.cmdTxt}>⚔️ P1 Attack</Text>
+        </TouchableOpacity>
+        <TouchableOpacity style={s.cmd} onPress={() => send({ type: "action", action: "defend", player: 1 })}>
+          <Text style={s.cmdTxt}>🛡️ P1 Defend</Text>
+        </TouchableOpacity>
+      </View>
+      <View style={s.row}>
+        <TouchableOpacity style={s.cmd} onPress={() => send({ type: "action", action: "attack", player: 2 })}>
+          <Text style={s.cmdTxt}>⚔️ P2 Attack</Text>
+        </TouchableOpacity>
+        <TouchableOpacity style={s.cmd} onPress={() => send({ type: "action", action: "defend", player: 2 })}>
+          <Text style={s.cmdTxt}>🛡️ P2 Defend</Text>
+        </TouchableOpacity>
+      </View>
+
+      <TouchableOpacity style={s.scanToggle} onPress={() => setScannerOpen((o: boolean) => !o)}>
+        <Text style={s.cmdTxt}>{scannerOpen ? "▲ Hide close-up scan" : "▼ Scan a card close-up"}</Text>
+      </TouchableOpacity>
+
+      {scannerOpen && (
+        <View style={s.scannerPanel}>
+          {!perm?.granted ? (
+            <TouchableOpacity style={s.bigBtn} onPress={requestPerm}>
+              <Text style={s.bigBtnTxt}>Grant camera access</Text>
+            </TouchableOpacity>
+          ) : (
+            <>
+              <CameraView ref={cam} style={s.closeUpCam} facing="back" />
+              <View style={s.row}>
+                <TouchableOpacity
+                  style={[s.stateToggle, scanState === "attack" && s.stateToggleOn]}
+                  onPress={() => setScanState("attack")}>
+                  <Text style={s.cmdTxt}>Attack position</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[s.stateToggle, scanState === "defense" && s.stateToggleOn]}
+                  onPress={() => setScanState("defense")}>
+                  <Text style={s.cmdTxt}>Defense position</Text>
+                </TouchableOpacity>
+              </View>
+              <View style={s.row}>
+                <TouchableOpacity style={s.cmd} onPress={() => scanForPlayer(1)}>
+                  <Text style={s.cmdTxt}>📷 This is Player 1's card</Text>
+                </TouchableOpacity>
+                <TouchableOpacity style={s.cmd} onPress={() => scanForPlayer(2)}>
+                  <Text style={s.cmdTxt}>📷 This is Player 2's card</Text>
+                </TouchableOpacity>
+              </View>
+              {!!scanStatus && <Text style={s.hint}>{scanStatus}</Text>}
+            </>
+          )}
+        </View>
+      )}
+    </View>
+  );
+}
+
+
+function PlayerCard({ p, anim, active }: { p: any; anim: Animated.Value; active: boolean }) {
+  const pct = Math.max(0, (p.hp / p.maxHp) * 100);
+  const tx = anim.interpolate({ inputRange: [-1, 1], outputRange: [-12, 12] });
+  return (
+    <Animated.View style={[s.player, active && s.turn, { transform: [{ translateX: tx }] }]}>
+      <Text style={s.name}>{p.name}{active ? "  ●" : ""}</Text>
+      <View style={s.bar}><View style={[s.fill, { width: `${pct}%` }]} /></View>
+      <Text style={s.hp}>{p.hp} / {p.maxHp} HP</Text>
+      <Text style={s.wins}>Wins: {p.wins}</Text>
+    </Animated.View>
+  );
+}
+
+const s = StyleSheet.create({
+  root: { flex: 1, backgroundColor: "#0d1018", paddingTop: 50, paddingHorizontal: 12 },
+  center: { flex: 1, backgroundColor: "#0d1018", alignItems: "center", justifyContent: "center", padding: 20 },
+  title: { color: "#f5c451", fontSize: 22, fontWeight: "bold", textAlign: "center", marginBottom: 6 },
+  subtitle: { color: "#8a94ad", fontSize: 14, marginBottom: 20 },
+  roleBtn: { backgroundColor: "#161b27", borderColor: "#2a3346", borderWidth: 1, borderRadius: 14,
+    padding: 18, marginTop: 12, width: "100%" },
+  roleBtnTitle: { color: "#e8ecf6", fontSize: 16, fontWeight: "bold" },
+  roleBtnSub: { color: "#8a94ad", fontSize: 12, marginTop: 4 },
+  cam: { flex: 1, borderRadius: 16, overflow: "hidden", marginBottom: 8 },
+  status: { color: "#e8ecf6", textAlign: "center", paddingVertical: 6 },
+  bigBtn: { backgroundColor: "#16271e", borderColor: "#5fd97a", borderWidth: 1, borderRadius: 14,
+    padding: 16, alignItems: "center", marginBottom: 8 },
+  bigBtnOn: { backgroundColor: "#1f3a2a" },
+  bigBtnTxt: { color: "#fff", fontWeight: "bold" },
+  voiceBtn: { backgroundColor: "#221627", borderColor: "#b06bff", borderWidth: 1, borderRadius: 14,
+    padding: 16, alignItems: "center", marginBottom: 4 },
+  voiceOn: { backgroundColor: "#3a1f4a" },
+  hint: { color: "#8a94ad", fontSize: 12, textAlign: "center", paddingVertical: 6 },
+  win: { color: "#f5c451", fontSize: 18, fontWeight: "bold", textAlign: "center", marginBottom: 8 },
+  arena: { flexDirection: "row", gap: 12, marginBottom: 12 },
+  player: { flex: 1, backgroundColor: "#161b27", borderColor: "#2a3346", borderWidth: 1, borderRadius: 16, padding: 14 },
+  turn: { borderColor: "#f5c451" },
+  name: { color: "#e8ecf6", fontWeight: "bold", fontSize: 15 },
+  bar: { height: 16, backgroundColor: "#0c1019", borderRadius: 10, marginVertical: 8, overflow: "hidden",
+    borderWidth: 1, borderColor: "#2a3346" },
+  fill: { height: "100%", borderRadius: 10, backgroundColor: "#5fd97a" },
+  hp: { color: "#8a94ad", fontSize: 12, textAlign: "right" },
+  wins: { color: "#f5c451", fontSize: 12, marginTop: 6 },
+  row: { flexDirection: "row", gap: 8 },
+  cmd: { flex: 1, padding: 14, borderRadius: 12, alignItems: "center", borderWidth: 1,
+    borderColor: "#2a3346", backgroundColor: "#161b27" },
+  cmdTxt: { color: "#fff", fontWeight: "bold" },
+  scanToggle: { padding: 12, alignItems: "center", marginTop: 4 },
+  scannerPanel: { backgroundColor: "#161b27", borderColor: "#2a3346", borderWidth: 1,
+    borderRadius: 16, padding: 10, marginTop: 4, gap: 8 },
+  closeUpCam: { height: 180, borderRadius: 12, overflow: "hidden", marginBottom: 8 },
+  stateToggle: { flex: 1, padding: 10, borderRadius: 10, alignItems: "center", borderWidth: 1,
+    borderColor: "#2a3346", backgroundColor: "#0d1018" },
+  stateToggleOn: { borderColor: "#f5c451", backgroundColor: "#1d2434" },
+});
